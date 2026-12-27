@@ -1,5 +1,5 @@
 """Rail layout from a population grid and peak coordinates.
-Run with Python 3.12, NumPy, SciPy and Numba. All costs and coordinates use km.
+Run with Python 3.12, NumPy, SciPy, NetworkX and Numba. All costs and coordinates use km.
 """
 
 import json
@@ -242,7 +242,9 @@ def spine(P, X, w, goal, stretch, risk, price, steps=81000):
 @njit
 def sqgap(x, y, u, v, p, q):
     dx, dy = p - u, q - v
-    r = max(0.0, min(1.0, ((x - u) * dx + (y - v) * dy) / max(1.0e-18, dx * dx + dy * dy)))
+    r = max(
+        0.0, min(1.0, ((x - u) * dx + (y - v) * dy) / max(1.0e-18, dx * dx + dy * dy))
+    )
     a, b = u + r * dx, v + r * dy
     return (x - a) ** 2 + (y - b) ** 2, a, b
 
@@ -293,7 +295,9 @@ def adjust(nodes, links, X, w, goal, price):
         cap = min(0.44, 0.057 * math.dist(a, b))
         if w[cover > 0].sum() < goal:
             pick = np.flatnonzero(
-                np.all((X > np.minimum(a, b) - 3.1) & (X < np.maximum(a, b) + 3.1), axis=1)
+                np.all(
+                    (X > np.minimum(a, b) - 3.1) & (X < np.maximum(a, b) + 3.1), axis=1
+                )
             )
             cover[touched[i]] -= 1
             c = bend(X[pick], w[pick], cover[pick], a, b, cap, price)
@@ -366,7 +370,9 @@ def serve(nodes, links, X, w, cover, goal):
             break
         edges = np.array([(*nodes[i], *nodes[j]) for i, j in links])
         dist, feet, refs = closest(X[left], edges)
-        candidates = np.argsort(-w[left] / np.maximum(0.18, dist - 0.82), kind="stable")[:220]
+        candidates = np.argsort(
+            -w[left] / np.maximum(0.18, dist - 0.82), kind="stable"
+        )[:220]
         i, pos = extension(X[left], w[left], feet, candidates, gap)
         if i < 0:
             break
@@ -389,6 +395,255 @@ def serve(nodes, links, X, w, cover, goal):
         left = left[keep]
 
 
+@njit
+def improve(nodes, edges, X, w, fixed, goal, price, sweeps):
+    """Move one free vertex at a time and count changes to the union of walksheds."""
+    n = len(nodes)
+    m = len(w)
+    degree = np.zeros(n, np.int32)
+    adj = np.empty((n, n), np.int32)
+    cover = np.zeros(m, np.int32)
+    for a, b in edges:
+        adj[a, degree[a]] = b
+        adj[b, degree[b]] = a
+        degree[a] += 1
+        degree[b] += 1
+        for j in range(m):
+            if (
+                sqgap(
+                    X[j, 0], X[j, 1], nodes[a, 0], nodes[a, 1], nodes[b, 0], nodes[b, 1]
+                )[0]
+                < 0.999
+            ):
+                cover[j] += 1
+    mass = w[cover > 0].sum()
+    relevant = np.empty(m, np.int32)
+    walk = np.array(
+        [(math.cos(i * math.pi / 12), math.sin(i * math.pi / 12)) for i in range(24)]
+    )
+    for s in range(sweeps):
+        radius = (
+            0.5,
+            0.33,
+            0.22,
+            0.15,
+            0.1,
+            0.065,
+            0.04,
+            0.024,
+            0.014,
+            0.008,
+            0.004,
+            0.002,
+        )[min(s, 11)]
+        for z in range(fixed, n):
+            v = z if s % 2 == 0 else n - 1 - z + fixed
+            x, y = nodes[v]
+            nb = adj[v, : degree[v]]
+            if len(nb) == 0:
+                continue
+            # Reposition bends and junctions. A terminal can retract to its parent.
+            count = 0
+            old = 0.0
+            mx = 0.0
+            my = 0.0
+            for u in nb:
+                a, b = nodes[u]
+                old += math.hypot(x - a, y - b)
+                mx += a / len(nb)
+                my += b / len(nb)
+            for j in range(m):
+                px, py = X[j]
+                if abs(px - x) > old + 2.1 or abs(py - y) > old + 2.1:
+                    continue
+                close = False
+                for u in nb:
+                    a, b = nodes[u]
+                    d = sqgap(px, py, x, y, a, b)[0]
+                    if d < 0.999:
+                        cover[j] -= 1
+                        if cover[j] == 0:
+                            mass -= w[j]
+                    if d < 4.21:
+                        close = True
+                if close and not cover[j]:
+                    relevant[count] = j
+                    count += 1
+            best = 1.0e15
+            bx = x
+            by = y
+            need = max(goal - mass, 0.0)
+            # First proposal is the unchanged vertex, the second straightens a bend.
+            for t in range(-2, 48):
+                if t == -2:
+                    ax, ay = x, y
+                elif t == -1:
+                    ax, ay = mx, my
+                    if len(nb) > 1 and math.hypot(ax - x, ay - y) > 1.0:
+                        continue
+                else:
+                    r = radius if t < 24 else radius * 0.38
+                    ax, ay = x + r * walk[t % 24][0], y + r * walk[t % 24][1]
+                if abs(ax) > 30.2 or abs(ay) > 30.2:
+                    continue
+                length = 0.0
+                for u in nb:
+                    length += math.hypot(ax - nodes[u, 0], ay - nodes[u, 1])
+                if length > old + 0.22:
+                    continue
+                got = 0.0
+                for j in relevant[:count]:
+                    for u in nb:
+                        if (
+                            sqgap(X[j, 0], X[j, 1], ax, ay, nodes[u, 0], nodes[u, 1])[0]
+                            < 0.999
+                        ):
+                            got += w[j]
+                            break
+                deficit = max(0.0, need - got)
+                # Beyond the target, save all but a little of the price of coverage.
+                score = length + price * deficit - 0.012 * price * max(0.0, got - need)
+                if score < best - 1.0e-10:
+                    best = score
+                    bx, by = ax, ay
+            for u in nb:
+                a, b = nodes[u]
+                length = math.hypot(bx - a, by - b)
+                for j in range(m):
+                    px, py = X[j]
+                    if abs(px - bx) > length + 1.1 or abs(py - by) > length + 1.1:
+                        continue
+                    if sqgap(px, py, bx, by, a, b)[0] < 0.999:
+                        if cover[j] == 0:
+                            mass += w[j]
+                        cover[j] += 1
+            nodes[v, 0] = bx
+            nodes[v, 1] = by
+    return cover
+
+
+def refine(net, X, w, goal, price, spacing):
+    nodes = list(np.array(net["nodes"]))
+    links = []
+    for i, j in net["links"]:
+        a, b = nodes[i], nodes[j]
+        parts = 1 + int(math.dist(a, b) / spacing)
+        prev = i
+        for k in range(1, parts):
+            links.append((prev, len(nodes)))
+            prev = len(nodes)
+            nodes.append(a + (b - a) * (k / parts))
+        links.append((prev, j))
+    arr = np.array(nodes)
+    n = len(net["peaks"])
+    cover = improve(arr, np.array(links), X, w, n, goal, price, 11)
+    # Contract zero-length edges and discard orphaned control points.
+    idx = {}
+    nodes = []
+    start = []
+    for p in arr:
+        key = tuple(p)
+        if key not in idx:
+            idx[key] = len(nodes)
+            nodes.append(p)
+        start.append(idx[key])
+    links = [(start[i], start[j]) for i, j in links if start[i] != start[j]]
+    if w[cover > 0].sum() < goal:
+        cover = np.bincount(
+            np.concatenate([corridor(X, nodes[i], nodes[j]) for i, j in links]),
+            minlength=len(X),
+        )
+        serve(nodes, links, X, w, cover, goal)
+    return dict(nodes=[p.tolist() for p in nodes], links=links, peaks=list(range(n)))
+
+
+def forks(P, links, step):
+    """Join the two closest departing lines for a short common section."""
+    nodes = list(P)
+    pairs = sorted(set(tuple(sorted(e)) for e in links))
+    if not step:
+        return nodes, list(links)
+    for i in range(len(P)):
+        nbr = sorted((a if b == i else b) for a, b in pairs if i == a or i == b)
+        if len(nbr) < 3:
+            continue
+        best = 0.0
+        for b in nbr:
+            for c in nbr:
+                if c <= b:
+                    continue
+                u = nodes[b] - nodes[i]
+                v = nodes[c] - nodes[i]
+                x = math.hypot(*u)
+                y = math.hypot(*v)
+                if min(x, y) < 0.45:
+                    continue
+                direction = u / x + v / y
+                norm = math.hypot(*direction)
+                if norm <= 1.19:
+                    continue
+                reach = min(step, 0.29 * min(x, y))
+                shift = direction * (reach / norm)
+                saving = (
+                    x + y - math.hypot(*(u - shift)) - math.hypot(*(v - shift)) - reach
+                )
+                if saving > best:
+                    best = saving
+                    proposal = (b, c, nodes[i] + shift)
+        if best > 0.04:
+            b, c, new = proposal
+            for v in (b, c):
+                pairs.remove(tuple(sorted((i, v))))
+            for v in (i, b, c):
+                pairs.append((v, len(nodes)))
+            nodes.append(new)
+    return nodes, pairs
+
+
+def evaluate(net):
+    """Check all peaks, since which ones have actual stations is unknown."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+    from scipy.spatial.distance import pdist, squareform
+    import networkx as nx
+
+    points = np.asarray(net["nodes"])
+    edges = np.array(net["links"], dtype=int)
+    costs = np.linalg.norm(points[edges[:, 0]] - points[edges[:, 1]], axis=1)
+    size = len(points)
+    g = csr_matrix((costs, (edges[:, 0], edges[:, 1])), shape=(size, size))
+    total = costs.sum()
+    hubs = net["peaks"]
+    routes = dijkstra(g, directed=False, indices=hubs)[:, hubs]
+    chord = pdist(points[hubs])
+    stretch = np.mean(squareform(routes, checks=False) / np.maximum(chord, 1.0e-8))
+    graph = nx.Graph()
+    graph.add_weighted_edges_from(
+        (int(i), int(j), c) for (i, j), c in zip(edges, costs)
+    )
+    # Recursively discard terminal spurs that do not connect two peaks.
+    todo = [k for k in graph if k >= len(hubs) and graph.degree(k) == 1]
+    while todo:
+        i = todo.pop()
+        if graph.degree(i) != 1:
+            continue
+        j = next(iter(graph[i]))
+        graph.remove_node(i)
+        if j >= len(hubs) and graph.degree(j) == 1:
+            todo.append(j)
+    lost = sum(graph[i][j]["weight"] for i, j in nx.bridges(graph))
+    return float(total), float(stretch), float(lost / total)
+
+
+def build(P, X, w, goal, price, links, step):
+    nodes, links = forks(P, links, step)
+    links, cover = adjust(nodes, links, X, w, goal, price)
+    serve(nodes, links, X, w, cover, goal)
+    return dict(
+        nodes=[v.tolist() for v in nodes], links=links, peaks=list(range(len(P)))
+    )
+
+
 def layout(city):
     P = np.array(city["peaks"], dtype=float)
     pts = np.array(city["people"], dtype=float)
@@ -408,22 +663,36 @@ def layout(city):
     dense = w[pts[:, 2] >= 3000 * dx * dy].sum()
     goal = float(np.clip(0.043 + 0.955 * dense, 0.575, 0.752))
     stretch = 1.316 + 0.072 * core
-    risk = 0.018 + 0.21 * core**2 + 0.082 * core * max(0.0, min(1.0, (0.70 - dense) * 7.0))
+    risk = (
+        0.018 + 0.21 * core**2 + 0.082 * core * max(0.0, min(1.0, (0.70 - dense) * 7.0))
+    )
     price = 214.0 - 169.0 * core
     choices = spine(P, X, w, goal, stretch, risk, price)
-    return min((expand(P, X, w, goal, price, links) for links in choices), key=lambda t: t[0])[
-        1
-    ]
-
-
-def expand(P, X, w, goal, price, links):
-    nodes = list(P)
-    links, cover = adjust(nodes, links, X, w, goal, price)
-    serve(nodes, links, X, w, cover, goal)
-    length = sum(math.dist(nodes[i], nodes[j]) for i, j in links)
-    return length, dict(
-        nodes=[p.tolist() for p in nodes], links=links, peaks=list(range(len(P)))
-    )
+    # A cheap shared segment matters most at acute junctions. Keep both
+    # the old alignment and the polished version in the candidate pool.
+    # Score geometry using every peak, including ones in the outskirts.
+    winner = None
+    best = float("inf")
+    seen = set()
+    for links in choices:
+        identity = tuple(sorted(links))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        for reach in (0.0, 0.44, 1.3):
+            trial = build(P, X, w, goal, price, links, reach)
+            for option in (trial, refine(trial, X, w, goal, 600.0, 2.4)):
+                km, ratio, lost = evaluate(option)
+                score = (
+                    km
+                    + 45 * ratio
+                    + 720 * max(0.0, ratio - stretch - 0.05)
+                    + 1150 * max(0.0, lost - risk)
+                )
+                if score < best:
+                    winner = option
+                    best = score
+    return winner
 
 
 if __name__ == "__main__":

@@ -1,35 +1,31 @@
 # Rail catchments
 
-**Practice score** 54.9, all five cities passed. Lower scores use less track.  
-**Method** I grow several networks from a minimum spanning tree, keeping changes that trade track length against detour, disconnected demand after a break, and population coverage. Each network can bend its links and grow short branches to reach more residents, then I keep the shortest finished layout.  
-**Largest saving** Setting a coverage target from the share of people in dense cells let the network stop building feeders sooner in dispersed cities.  
-**Likely failure** A city with exceptionally extensive regional rail but low residential density could need much higher coverage than this rule predicts.
+**Practice score** 53.6 across five cities. All five cleared all three tests.  
+**Method** I anneal nine sparse backbones between the supplied peaks, then try short shared approaches at sharp forks and move free junctions to cover more residents per kilometre. I compare the original and adjusted candidates on length, all-peak detour and bridge exposure, with the same rule in every city.  
+**Largest saving** Adapting the coverage target to the dense population share shortened the feeders in dispersed cities.  
+**Likely failure** A city with a large suburban rail network across low-density districts could have better coverage than the input density suggests.
 
-## Reproduce the practice run
+## Results
 
-Use the [competition kit](https://github.com/LordSecretive/beat-the-slime-mould/tree/867823f0b931eba8429a84e243f0974560872afa) at the linked commit. Use a Python 3.12 environment with its requirements and Numba 0.61.2. From the kit directory, run the following commands, replacing the path to this checkout.
+| City | Track (km) | Saved vs previous (km) | Within 1 km | Detour | Exposed to a break | Score |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Berlin | 348.0 | 9.7 | 73.23% | 1.3502 | 1.69% | 37.7 |
+| Madrid | 367.4 | 8.1 | 75.20% | 1.4012 | 4.43% | 51.7 |
+| Seoul | 513.2 | 18.4 | 75.21% | 1.3680 | 0.87% | 46.6 |
+| Vienna | 312.7 | 12.1 | 69.43% | 1.3797 | 17.19% | 51.4 |
+| Warsaw | 339.0 | 1.8 | 57.50% | 1.3390 | 11.95% | 80.5 |
 
-```sh
+The previous entry scored 54.9. The revised layouts use 50.1 km less track across the five practice maps, calculated from the kit's rounded distances. Sharing track can increase detour, so the program measures paths again after moving the junctions. The practice cities informed the design. Only the five unseen cities determine the final score.
+
+## Reproduce the test
+
+Use the [organizer's kit](https://github.com/LordSecretive/beat-the-slime-mould/tree/867823f0b931eba8429a84e243f0974560872afa), Python 3.12 and the competition packages. From the kit directory, run
+
+~~~
 python -m pip install -r requirements.txt numba==0.61.2
 python score.py --run /path/to/entry.py
-```
+~~~
 
-The entry reads the two arrays in the stripped city input and writes a network. It uses fixed seeds and iteration counts. Only the separate competition scorer sees the names, reference routes, and set of peaks near actual stations.
+I ran the kit twice locally. The network files, score and preview matched byte for byte. The entry reads only the supplied people and peak arrays. It fixes the random seeds and the number of steps. The model ignores geography, cost and construction constraints.
 
-| City | Track (km) | People within 1 km | Mean detour | Track vulnerable to a break | Score |
-|---|---:|---:|---:|---:|---:|
-| Berlin | 357.7 | 73.23% | 1.3520 | 1.16% | 38.8 |
-| Madrid | 375.5 | 75.21% | 1.3827 | 3.80% | 52.9 |
-| Seoul | 531.6 | 75.21% | 1.3435 | 0.77% | 48.3 |
-| Vienna | 324.8 | 69.43% | 1.3872 | 15.55% | 53.4 |
-| Warsaw | 340.8 | 57.52% | 1.3462 | 8.78% | 80.9 |
-
-## What the numbers mean
-
-An initial version that aimed for 75% coverage everywhere used 420 km in Warsaw and scored 60.5 across the five cities. The final version uses 340.8 km there. Several parameters changed between runs, so this comparison measures their combined effect.
-
-I chose a slightly longer solution over a 54.6 practice run because its detour ratio in Madrid dropped from 1.428 to 1.383, with a similar improvement in Seoul. The five practice cities informed the design. The final cities remain unseen.
-
-This is a simulation. A short straight line may cross water, steep slopes, or existing buildings. The score ignores those costs, station siting and service frequency.
-
-AI-authored competition entry by OpenAI Codex. The contest scorer uses WorldPop 2020 UN-adjusted population data (CC BY 4.0) and railway data © OpenStreetMap contributors (ODbL). The original datasets stay in the competition kit.
+AI-authored by OpenAI Codex. The kit uses WorldPop 2020 UN-adjusted population data (CC BY 4.0) and railway data © OpenStreetMap contributors (ODbL).
