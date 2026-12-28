@@ -644,6 +644,192 @@ def build(P, X, w, goal, price, links, step):
     )
 
 
+def slopes(net):
+    """Marginal detour per km via shortest paths from all peaks.
+
+    A path tree is swept backwards from its leaves. Each destination sends
+    inverse chord length to its parent. Summing these loads across origins
+    measures the sensitivity of the mean detour to each link.
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import dijkstra
+    import networkx as nx
+
+    pos = np.array(net["nodes"])
+    edges = np.array(net["links"], dtype=int)
+    hubs = net["peaks"]
+    n = len(hubs)
+    start, end = edges.T
+    length = np.linalg.norm(pos[start] - pos[end], axis=1)
+    graph = csr_matrix((length, (start, end)), shape=(len(pos), len(pos)))
+    dist, prev = dijkstra(graph, directed=False, indices=hubs, return_predecessors=True)
+    flow = np.zeros(len(length))
+    bridge = np.zeros(len(length))
+    where = {(int(u), int(v)): i for i, (u, v) in enumerate(edges)}
+    where.update({(v, u): i for (u, v), i in list(where.items())})
+    for origin in hubs:
+        load = np.zeros(len(pos))
+        load[:n] = 1.0 / np.maximum(
+            1.0e-6, np.linalg.norm(pos[:n] - pos[origin], axis=1)
+        )
+        load[origin] = 0.0
+        for child in np.argsort(-dist[origin], kind="stable"):
+            par = int(prev[origin, child])
+            if par >= 0:
+                flow[where[par, int(child)]] += load[child]
+                load[par] += load[child]
+    flow /= n * (n - 1)
+    tree = nx.Graph()
+    tree.add_edges_from(where)
+    dead = [v for v in tree if v >= n and tree.degree(v) == 1]
+    while dead:
+        v = dead.pop()
+        p = next(iter(tree[v]))
+        tree.remove_node(v)
+        if p >= n and tree.degree(p) == 1:
+            dead.append(p)
+    for u, v in nx.bridges(tree):
+        bridge[where[u, v]] = 1.0
+    return flow, bridge
+
+
+def align(net, X, rate):
+    """Shorten linked sections jointly while keeping a population catchment.
+
+    Allocate every served cell to its closest segment. On each outer pass
+    reallocate the cells, then use the gradient of distance to the nearest
+    point along that segment (the endpoint if the projection falls outside).
+    """
+    from scipy.optimize import minimize
+
+    node = np.array(net["nodes"])
+    fixed = len(net["peaks"])
+    links = np.array(net["links"], dtype=np.int32)
+    start, end = links.T
+    m = len(node)
+    if m <= fixed:
+        return net
+    d, _, ref = closest(X, np.column_stack((node[start], node[end])))
+    mask = d < 0.9997
+    flow, bridges = slopes(net)
+    weights = 1.0 + rate * flow + 0.6 * bridges
+    for scale, penalty in (
+        (0.012, 25.0),
+        (0.002, 180.0),
+        (0.001, 1100.0),
+        (0.00068, 9000.0),
+    ):
+        pts = X[mask]
+        a, b = start[ref[mask]], end[ref[mask]]
+
+        def value(free):
+            node[fixed:] = free.reshape(-1, 2)
+            vec = node[start] - node[end]
+            length = np.sqrt((vec * vec).sum(axis=1) + 1.0e-8)
+            unit = vec * (weights / length)[:, None]
+            direction = node[b] - node[a]
+            shift = node[a] - pts
+            t = np.clip(
+                -(shift * direction).sum(axis=1)
+                / np.maximum((direction * direction).sum(axis=1), 1.0e-15),
+                0,
+                1,
+            )
+            dist = shift + t[:, None] * direction
+            sq = (dist * dist).sum(axis=1)
+            excess = np.maximum(sq - (1.0 - scale) ** 2, 0.0)
+            cost = np.dot(length, weights) + penalty * np.dot(excess, excess)
+            add = 4.0 * penalty * excess[:, None] * dist
+            grad = np.empty_like(node)
+            for k in range(2):
+                grad[:, k] = (
+                    np.bincount(start, unit[:, k], minlength=m)
+                    - np.bincount(end, unit[:, k], minlength=m)
+                    + np.bincount(a, add[:, k] * (1 - t), minlength=m)
+                    + np.bincount(b, add[:, k] * t, minlength=m)
+                )
+            return cost, grad[fixed:].ravel()
+
+        opt = minimize(
+            value,
+            node[fixed:].ravel().copy(),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": 160, "ftol": 1.0e-10, "maxcor": 8},
+        )
+        node[fixed:] = opt.x.reshape(-1, 2)
+        d, _, ref = closest(X, np.column_stack((node[start], node[end])))
+    return dict(nodes=node.tolist(), links=net["links"], peaks=net["peaks"])
+
+
+def reaches(net, X, w):
+    """Measure access on a 50 m sampling grid, including both ends of each link."""
+    from scipy.spatial import cKDTree
+
+    node = np.asarray(net["nodes"])
+    sample = []
+    for i, j in net["links"]:
+        a, b = node[i], node[j]
+        steps = max(1, int(math.dist(a, b) / 0.05))
+        sample.append(a + np.linspace(0, 1, steps + 1)[:, None] * (b - a))
+    gaps = cKDTree(np.vstack(sample)).query(X)[0]
+    return float(w[gaps <= 1.0].sum())
+
+
+def consolidate(net):
+    """Merge adjacent control points less than 20 cm apart, never two peaks."""
+    pos = np.array(net["nodes"])
+    if not np.isfinite(pos).all() or np.max(np.abs(pos)) > 30.4:
+        return None
+    n = len(net["peaks"])
+    group = list(range(len(pos)))
+
+    def root(v):
+        while group[v] != v:
+            v = group[v]
+        return v
+
+    for i, j in net["links"]:
+        a, b = sorted((root(i), root(j)))
+        if a != b and b >= n and math.dist(pos[a], pos[b]) < 0.0002:
+            group[b] = a
+    keep = [i for i in range(len(pos)) if root(i) == i]
+    ix = {i: z for z, i in enumerate(keep)}
+    links = set()
+    for i, j in net["links"]:
+        a, b = sorted((ix[root(i)], ix[root(j)]))
+        if a != b:
+            links.add((a, b))
+    return dict(nodes=pos[keep].tolist(), links=sorted(links), peaks=net["peaks"])
+
+
+def polish(net, X, w):
+    """Retain shorter alternatives only if service and all-peak safeguards hold."""
+    target = reaches(net, X, w)
+    total, stretch, risk = evaluate(net)
+    winner = net
+    best = total
+    for spacing in (1.25, 0.84):
+        first = refine(net, X, w, target, 300.0, spacing)
+        for rate in (28.0, 68.0, 130.0):
+            p = align(first, X, rate)
+            for stage in range(2):
+                if stage:
+                    p = align(refine(p, X, w, target, 350.0, 0.95), X, rate)
+                candidate = consolidate(p)
+                if candidate is None:
+                    continue
+                km, ratio, lost = evaluate(candidate)
+                if (
+                    km < best - 0.01
+                    and ratio <= stretch
+                    and lost <= risk + 1.0e-10
+                    and reaches(candidate, X, w) >= target - 1.0e-12
+                ):
+                    winner, best = candidate, km
+    return winner
+
+
 def layout(city):
     P = np.array(city["peaks"], dtype=float)
     pts = np.array(city["people"], dtype=float)
@@ -692,7 +878,7 @@ def layout(city):
                 if score < best:
                     winner = option
                     best = score
-    return winner
+    return polish(winner, X, w)
 
 
 if __name__ == "__main__":
